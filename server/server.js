@@ -131,7 +131,7 @@ io.on("connection", (socket) => {
     await startRecording(cameraId);
   });
 
-  socket.on("stop-camera", ({ cameraId }, callback) => {
+  socket.on("stop-camera", async ({ cameraId }, callback) => {
     console.log("🛑 stop-camera received:", cameraId);
     
     const cam = cameras.get(cameraId);
@@ -142,19 +142,19 @@ io.on("connection", (socket) => {
     }
 
     const savedFile = cam.recorder?.outputPath || "unknown";
-    cleanupCamera(cameraId);
+    await cleanupCamera(cameraId, socket, true);
     console.log("✅ Camera stopped and recording saved:", cameraId);
     console.log(`📁 Saved to: ${savedFile}`);
     
     callback?.({ success: true, file: savedFile });
   });
 
-  socket.on("disconnect", () => {
+  socket.on("disconnect", async () => {
     console.log("🔴 Client disconnected:", socket.id);
     // Clean up ALL cameras for this socket
     for (const [cameraId, cam] of cameras.entries()) {
       if (cam.socketId === socket.id) {
-        cleanupCamera(cameraId);
+        await cleanupCamera(cameraId, null, true);
       }
     }
     console.log(`📊 Active cameras: ${cameras.size}`);
@@ -198,12 +198,18 @@ m=video ${ffmpegPort} RTP/AVP ${payloadType}
 a=rtpmap:${payloadType} VP8/90000
 a=recvonly`;
 
-  const sdpPath = path.join(__dirname, `recordings/${cameraId}.sdp`);
+  // Create directory per camera
+  const cameraDir = path.join(__dirname, `recordings/${cameraId}`);
+  if (!fs.existsSync(cameraDir)) {
+    fs.mkdirSync(cameraDir, { recursive: true });
+  }
+
+  const sdpPath = path.join(cameraDir, `stream.sdp`);
   fs.writeFileSync(sdpPath, sdp);
 
   // Generate unique filename with timestamp
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const outputPath = path.join(__dirname, `recordings/${cameraId}_${timestamp}.webm`);
+  const outputPath = path.join(cameraDir, `${cameraId}_${timestamp}.webm`);
 
   console.log(`🎬 Starting FFmpeg: ${cameraId}`);
   console.log(`   FFmpeg will listen on port: ${ffmpegPort}`);
@@ -274,19 +280,67 @@ a=recvonly`;
 /* ======================
    CLEANUP
 ====================== */
-function cleanupCamera(cameraId) {
+async function cleanupCamera(cameraId, socket = null, triggerAnalysis = true) {
   const cam = cameras.get(cameraId);
   if (!cam) return;
 
   console.log("❌ Cleaning up:", cameraId);
 
+  const outputPath = cam.recorder?.outputPath;
+  const ffmpegProcess = cam.recorder?.ffmpeg;
+  const socketId = cam.socketId; // Store before deleting
+
+  // Close mediasoup resources
   cam.producer?.close();
   cam.transport?.close();
   cam.recorder?.consumer?.close();
   cam.recorder?.plainTransport?.close();
-  cam.recorder?.ffmpeg?.kill("SIGINT");
 
+  // Gracefully stop FFmpeg
+  if (ffmpegProcess) {
+    ffmpegProcess.kill("SIGTERM");
+    
+    // Wait for FFmpeg to finish
+    await new Promise((resolve) => {
+      ffmpegProcess.on("close", (code) => {
+        console.log(`📼 FFmpeg closed (${cameraId}), exit code: ${code}`);
+        resolve();
+      });
+      
+      // Timeout after 10 seconds
+      setTimeout(() => {
+        if (!ffmpegProcess.killed) {
+          console.log(`⚠️ FFmpeg timeout, force killing (${cameraId})`);
+          ffmpegProcess.kill("SIGKILL");
+        }
+        resolve();
+      }, 10000);
+    });
+  }
+
+  // Remove from cameras map
   cameras.delete(cameraId);
+
+  // Trigger AI analysis after FFmpeg finishes
+  if (triggerAnalysis && outputPath && fs.existsSync(outputPath)) {
+    setTimeout(async () => {
+      try {
+        // Lazy load ml.js to avoid circular dependencies and startup issues
+        const { analyzeAndNotify } = await import("./ml.js");
+        const targetSocket = io.sockets.sockets.get(socketId);
+        if (targetSocket) {
+          console.log(`🤖 Starting AI analysis: ${outputPath}`);
+          await analyzeAndNotify(outputPath, targetSocket).catch(err => {
+            console.error("Analysis failed:", err.message);
+          });
+        } else {
+          console.warn(`⚠️ Socket ${socketId} not found for analysis notification.`);
+        }
+      } catch (err) {
+        console.error("Error during AI analysis trigger:", err.message);
+      }
+    }, 1000); // Small delay to ensure file is fully written
+  }
 }
 
 /* ======================

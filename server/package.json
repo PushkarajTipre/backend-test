@@ -4,6 +4,8 @@
   "dependencies": {
     "express": "^4.19.2",
     "socket.io": "^4.7.5",
-    "mediasoup": "^3.13.16"
+    "mediasoup": "^3.13.16",
+    "onnxruntime-node": "^1.17.0",
+    "sharp": "^0.33.2"
   }
 }

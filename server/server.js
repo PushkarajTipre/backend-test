@@ -8,6 +8,16 @@ import { Server } from "socket.io";
 import mediasoup from "mediasoup";
 import { spawn } from "child_process";
 
+// Lazy load ML module to avoid blocking server startup
+let analyzeAndNotify = null;
+async function getAnalyzeAndNotify() {
+  if (!analyzeAndNotify) {
+    const mlModule = await import("./ml.js");
+    analyzeAndNotify = mlModule.analyzeAndNotify;
+  }
+  return analyzeAndNotify;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -131,7 +141,7 @@ io.on("connection", (socket) => {
     await startRecording(cameraId);
   });
 
-  socket.on("stop-camera", ({ cameraId }, callback) => {
+  socket.on("stop-camera", async ({ cameraId }, callback) => {
     console.log("🛑 stop-camera received:", cameraId);
     
     const cam = cameras.get(cameraId);
@@ -142,19 +152,19 @@ io.on("connection", (socket) => {
     }
 
     const savedFile = cam.recorder?.outputPath || "unknown";
-    cleanupCamera(cameraId);
+    await cleanupCamera(cameraId, socket);
     console.log("✅ Camera stopped and recording saved:", cameraId);
     console.log(`📁 Saved to: ${savedFile}`);
     
     callback?.({ success: true, file: savedFile });
   });
 
-  socket.on("disconnect", () => {
+  socket.on("disconnect", async () => {
     console.log("🔴 Client disconnected:", socket.id);
     // Clean up ALL cameras for this socket
     for (const [cameraId, cam] of cameras.entries()) {
       if (cam.socketId === socket.id) {
-        cleanupCamera(cameraId);
+        await cleanupCamera(cameraId, null, true); // Still analyze on disconnect
       }
     }
     console.log(`📊 Active cameras: ${cameras.size}`);
@@ -274,19 +284,61 @@ a=recvonly`;
 /* ======================
    CLEANUP
 ====================== */
-function cleanupCamera(cameraId) {
+async function cleanupCamera(cameraId, socket = null, triggerAnalysis = true) {
   const cam = cameras.get(cameraId);
   if (!cam) return;
 
   console.log("❌ Cleaning up:", cameraId);
 
+  const outputPath = cam.recorder?.outputPath;
+  const ffmpegProcess = cam.recorder?.ffmpeg;
+  const socketId = cam.socketId; // Store before deleting
+
+  // Close mediasoup resources
   cam.producer?.close();
   cam.transport?.close();
   cam.recorder?.consumer?.close();
   cam.recorder?.plainTransport?.close();
-  cam.recorder?.ffmpeg?.kill("SIGINT");
 
+  // Gracefully stop FFmpeg
+  if (ffmpegProcess) {
+    ffmpegProcess.kill("SIGTERM");
+    
+    // Wait for FFmpeg to finish
+    await new Promise((resolve) => {
+      ffmpegProcess.on("close", (code) => {
+        console.log(`📼 FFmpeg closed (${cameraId}), exit code: ${code}`);
+        resolve();
+      });
+      
+      // Timeout after 10 seconds
+      setTimeout(() => {
+        if (!ffmpegProcess.killed) {
+          console.log(`⚠️ FFmpeg timeout, force killing (${cameraId})`);
+          ffmpegProcess.kill("SIGKILL");
+        }
+        resolve();
+      }, 10000);
+    });
+  }
+
+  // Remove from cameras map
   cameras.delete(cameraId);
+
+  // Trigger AI analysis after FFmpeg finishes
+  if (triggerAnalysis && outputPath && fs.existsSync(outputPath)) {
+    setTimeout(async () => {
+      try {
+        const analyzeFn = await getAnalyzeAndNotify();
+        const socketToUse = socket || (socketId ? io.sockets.sockets.get(socketId) : null);
+        await analyzeFn(outputPath, socketToUse).catch(err => {
+          console.error("Analysis failed:", err.message);
+        });
+      } catch (err) {
+        console.error("Failed to load ML module:", err.message);
+      }
+    }, 1000); // Small delay to ensure file is fully written
+  }
 }
 
 /* ======================

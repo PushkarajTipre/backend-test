@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# SSL Certificates
+server/certs/
+
+# Recordings (generated media files)
+server/recordings/*.webm
+server/recordings/*.sdp
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Debug
+.npm
+.node_repl_history
+
+# Optional: package-lock (uncomment if you don't want to track it)
+# package-lock.json

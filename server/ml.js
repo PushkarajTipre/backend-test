@@ -695,3 +695,147 @@ export function getFrameCounts(videoPath) {
     counts: f.counts
   }));
 }
+
+/**
+ * Analyze frame buffer directly - optimized for real-time
+ */
+async function analyzeFrameBuffer(frameBuffer, model, cameraId) {
+  const tempDir = path.join(__dirname, "temp_frames");
+  if (!fs.existsSync(tempDir)) {
+    fs.mkdirSync(tempDir, { recursive: true });
+  }
+  
+  const tempPath = path.join(tempDir, `${cameraId}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}.jpg`);
+  
+  try {
+    fs.writeFileSync(tempPath, frameBuffer);
+    
+    const preprocessResult = await preprocessImage(tempPath);
+    const { tensor, paddingInfo } = preprocessResult;
+    
+    const feeds = { [model.inputNames[0]]: tensor };
+    const results = await model.run(feeds);
+    const output = results[model.outputNames[0]];
+    
+    const { count, detections } = processYoloOutput(output);
+    
+    const origShape = [paddingInfo.originalSize[1], paddingInfo.originalSize[0]];
+    const transformedDetections = detections.map(det => {
+      if (!det.bbox || det.bbox.length < 4) return det;
+      const transformedBoxes = inverseLetterboxBoxes([det.bbox], origShape, INPUT_SIZE);
+      return { ...det, bbox: transformedBoxes[0] };
+    });
+    
+    return {
+      total_count: count,
+      detections: transformedDetections
+    };
+  } finally {
+    // Clean up immediately
+    try {
+      fs.unlinkSync(tempPath);
+    } catch (e) {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+/**
+ * Real-time stream analyzer - processes frames from pipe and sends counts
+ */
+export async function analyzeStreamRealtime(ffmpegProcess, socket, cameraId, options = {}) {
+  const model = await loadModel();
+  
+  let frameCount = 0;
+  let buffer = Buffer.alloc(0);
+  let processingQueue = [];
+  const MAX_CONCURRENT = 3; // Process 3 frames in parallel
+  let activeProcessing = 0;
+  
+  const jpegStart = Buffer.from([0xFF, 0xD8]);
+  const jpegEnd = Buffer.from([0xFF, 0xD9]);
+  
+  // Process queue with concurrency control
+  async function processQueue() {
+    while (processingQueue.length > 0 && activeProcessing < MAX_CONCURRENT) {
+      const frameData = processingQueue.shift();
+      if (!frameData) break;
+      
+      activeProcessing++;
+      
+      // Process frame (non-blocking)
+      analyzeFrameBuffer(frameData.buffer, model, cameraId)
+        .then(analysis => {
+          frameCount = frameData.frameNumber;
+          
+          // Send count with cameraId
+          if (socket && socket.connected) {
+            socket.emit("frame-detection", {
+              cameraId: cameraId,
+              frame: frameCount,
+              count: analysis.total_count,
+              timestamp: Date.now()
+            });
+          }
+          
+          console.log(`   [${cameraId}] Frame ${frameCount}: ${analysis.total_count} objects`);
+        })
+        .catch(err => {
+          console.error(`[${cameraId}] Frame ${frameData.frameNumber} error:`, err.message);
+        })
+        .finally(() => {
+          activeProcessing--;
+          // Process next in queue
+          setImmediate(() => processQueue());
+        });
+    }
+  }
+  
+  return new Promise((resolve, reject) => {
+    let frameNumber = 0;
+    
+    ffmpegProcess.stdout.on('data', async (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      
+      // Find JPEG frames in buffer
+      let startIdx = buffer.indexOf(jpegStart);
+      
+      while (startIdx !== -1) {
+        const endIdx = buffer.indexOf(jpegEnd, startIdx);
+        
+        if (endIdx !== -1) {
+          // Extract complete JPEG frame
+          const frameBuffer = buffer.slice(startIdx, endIdx + 2);
+          buffer = buffer.slice(endIdx + 2);
+          
+          frameNumber++;
+          
+          // Add to processing queue (process EVERY frame)
+          processingQueue.push({
+            frameNumber,
+            buffer: frameBuffer
+          });
+          
+          // Trigger queue processing
+          processQueue();
+          
+          startIdx = buffer.indexOf(jpegStart);
+        } else {
+          break; // Wait for more data
+        }
+      }
+    });
+    
+    ffmpegProcess.on('close', () => {
+      // Wait for all processing to complete
+      const waitForCompletion = setInterval(() => {
+        if (processingQueue.length === 0 && activeProcessing === 0) {
+          clearInterval(waitForCompletion);
+          resolve();
+        }
+      }, 100);
+    });
+    
+    ffmpegProcess.on('error', reject);
+  });
+}

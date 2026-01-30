@@ -16,6 +16,9 @@ const __dirname = path.dirname(__filename);
 ====================== */
 const app = express();
 
+// Serve static files (HTML)
+app.use(express.static(path.join(__dirname)));
+
 const server = https.createServer({
   key: fs.readFileSync(path.join(__dirname, "certs/server.key")),
   cert: fs.readFileSync(path.join(__dirname, "certs/server.crt"))
@@ -207,88 +210,111 @@ a=recvonly`;
   const sdpPath = path.join(cameraDir, `stream.sdp`);
   fs.writeFileSync(sdpPath, sdp);
 
-  // Generate unique filename with timestamp
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const outputPath = path.join(cameraDir, `${cameraId}_${timestamp}.webm`);
+  // Create temp directory for frame buffers
+  const tempDir = path.join(__dirname, "temp_frames");
+  if (!fs.existsSync(tempDir)) {
+    fs.mkdirSync(tempDir, { recursive: true });
+  }
 
-  console.log(`🎬 Starting FFmpeg: ${cameraId}`);
+  console.log(`🎬 Starting real-time analysis: ${cameraId}`);
   console.log(`   FFmpeg will listen on port: ${ffmpegPort}`);
   console.log(`   Payload type: ${payloadType}`);
-  console.log(`   Output file: ${outputPath}`);
 
-  // Start FFmpeg FIRST - it needs to bind to the port before we send data
-  // Using WebM with copy codec - no decode/encode needed
+  // Start FFmpeg first - it needs to bind to the port
   const ffmpeg = spawn("ffmpeg", [
     "-y",
-    "-loglevel", "info",
+    "-loglevel", "error",
     "-protocol_whitelist", "file,udp,rtp",
     "-fflags", "+genpts+discardcorrupt",
+    "-flags", "low_delay",
+    "-strict", "experimental",
+    "-reorder_queue_size", "0",
     "-i", sdpPath,
-    "-c:v", "copy",  // Direct copy - no transcoding
-    "-f", "webm",    // WebM container (native for VP8)
-    outputPath
+    "-vf", "fps=1",
+    "-f", "image2pipe",
+    "-vcodec", "mjpeg",
+    "-q:v", "3",
+    "-"
   ]);
 
   ffmpeg.stderr.on("data", (data) => {
     const msg = data.toString().trim();
-    if (msg) {
-      console.log(`FFmpeg (${cameraId}):`, msg);
+    if (msg && (msg.includes("error") || msg.includes("Error"))) {
+      console.error(`FFmpeg error (${cameraId}):`, msg);
     }
   });
 
   ffmpeg.on("error", (err) => {
-    console.error(`❌ FFmpeg spawn error (${cameraId}):`, err.message);
+    console.error(`❌ FFmpeg error (${cameraId}):`, err.message);
   });
 
-  ffmpeg.on("close", (code) => {
-    console.log(`📼 FFmpeg closed (${cameraId}), exit code: ${code}`);
-  });
-
-  // Wait for FFmpeg to start and bind to the UDP port
-  console.log(`⏳ Waiting for FFmpeg to start...`);
+  // Wait for FFmpeg to start and bind to port
   await new Promise(resolve => setTimeout(resolve, 2000));
 
-  // Tell mediasoup to SEND RTP to FFmpeg's port
+  // Connect transport
   await plainTransport.connect({
     ip: "127.0.0.1",
     port: ffmpegPort
   });
   console.log(`✅ PlainTransport connected → sending RTP to port ${ffmpegPort}`);
 
-  // Request a keyframe from the producer BEFORE resuming
-  // This ensures FFmpeg gets a keyframe first
+  // Request keyframe and resume consumer
   await consumer.requestKeyFrame();
   console.log(`🔑 Keyframe requested from producer`);
-
-  // Now start sending RTP data
+  
   await consumer.resume();
-  console.log(`▶️ Consumer resumed - recording in progress: ${cameraId}`);
+  console.log(`▶️ Consumer resumed - streaming started: ${cameraId}`);
+  
+  // Wait a bit for stream to stabilize
+  await new Promise(resolve => setTimeout(resolve, 1000));
 
-  // Request another keyframe after a short delay to be safe
-  setTimeout(async () => {
-    try {
-      await consumer.requestKeyFrame();
-      console.log(`🔑 Second keyframe requested`);
-    } catch (e) {
-      // Consumer might be closed
-    }
-  }, 500);
+  // Start real-time analysis for this specific camera
+  const socket = io.sockets.sockets.get(cam.socketId);
+  if (socket) {
+    startRealtimeAnalysis(cameraId, ffmpeg, socket);
+  }
 
-  cam.recorder = { plainTransport, consumer, ffmpeg, rtpPort: ffmpegPort, outputPath };
+  cam.recorder = { 
+    plainTransport, 
+    consumer, 
+    ffmpeg, 
+    rtpPort: ffmpegPort,
+    analysisActive: true
+  };
+}
+
+/**
+ * Start real-time analysis for a camera
+ */
+async function startRealtimeAnalysis(cameraId, ffmpegProcess, socket) {
+  try {
+    const { analyzeStreamRealtime } = await import("./ml.js");
+    
+    console.log(`🤖 Starting real-time analysis for ${cameraId}`);
+    
+    analyzeStreamRealtime(ffmpegProcess, socket, cameraId, {})
+      .catch(err => {
+        if (err.message !== "Stream ended") {
+          console.error(`Analysis error (${cameraId}):`, err.message);
+        }
+      });
+    
+  } catch (err) {
+    console.error(`Error starting analysis (${cameraId}):`, err.message);
+  }
 }
 
 /* ======================
    CLEANUP
 ====================== */
-async function cleanupCamera(cameraId, socket = null, triggerAnalysis = true) {
+async function cleanupCamera(cameraId, socket = null, triggerAnalysis = false) {
   const cam = cameras.get(cameraId);
   if (!cam) return;
 
   console.log("❌ Cleaning up:", cameraId);
 
-  const outputPath = cam.recorder?.outputPath;
   const ffmpegProcess = cam.recorder?.ffmpeg;
-  const socketId = cam.socketId; // Store before deleting
+  const socketId = cam.socketId;
 
   // Close mediasoup resources
   cam.producer?.close();
@@ -307,39 +333,24 @@ async function cleanupCamera(cameraId, socket = null, triggerAnalysis = true) {
         resolve();
       });
       
-      // Timeout after 10 seconds
+      // Timeout after 5 seconds
       setTimeout(() => {
         if (!ffmpegProcess.killed) {
           console.log(`⚠️ FFmpeg timeout, force killing (${cameraId})`);
           ffmpegProcess.kill("SIGKILL");
         }
         resolve();
-      }, 10000);
+      }, 5000);
     });
   }
 
   // Remove from cameras map
   cameras.delete(cameraId);
-
-  // Trigger AI analysis after FFmpeg finishes
-  if (triggerAnalysis && outputPath && fs.existsSync(outputPath)) {
-    setTimeout(async () => {
-      try {
-        // Lazy load ml.js to avoid circular dependencies and startup issues
-        const { analyzeAndNotify } = await import("./ml.js");
-        const targetSocket = io.sockets.sockets.get(socketId);
-        if (targetSocket) {
-          console.log(`🤖 Starting AI analysis: ${outputPath}`);
-          await analyzeAndNotify(outputPath, targetSocket).catch(err => {
-            console.error("Analysis failed:", err.message);
-          });
-        } else {
-          console.warn(`⚠️ Socket ${socketId} not found for analysis notification.`);
-        }
-      } catch (err) {
-        console.error("Error during AI analysis trigger:", err.message);
-      }
-    }, 1000); // Small delay to ensure file is fully written
+  
+  // Notify client that analysis stopped
+  const targetSocket = io.sockets.sockets.get(socketId);
+  if (targetSocket && targetSocket.connected) {
+    targetSocket.emit("analysis-stopped", { cameraId });
   }
 }
 
